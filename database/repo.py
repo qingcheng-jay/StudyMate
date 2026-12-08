@@ -1,129 +1,93 @@
-"""数据访问层：计划/任务/记录/会话/知识库文档的增删改查与统计。
-
-app.py（Streamlit 界面）、agent/tools/agent_tools.py（Agent 工具）、
-rag/rag_service.py 与 rag/backfill.py（知识库）都调用这里，
-保证界面与 Agent 读写的是同一份 SQLite。
-"""
-# —— 学习笔记：函数菜谱地图 ——
-# 菜谱A 转换器：对象进 → 抠字段贴标签 → 时间转字符串 → 字典出
-#        精讲：_plan_dict    同款：_task_dict / _record_dict / _doc_dict
-# 菜谱B 增  加：造草稿 → add → flush 拿号 → 记流水 → 交复印件
-#        精讲：create_plan   同款：create_task / create_document
-# 菜谱C 查：query → order_by → all/first/get → 翻译
-#        精讲：list_plans / get_plan
-#        收编：latest_plan / list_records / list_tasks / get_task / list_documents / get_document
-# 菜谱D 删：get 问在不在 → 留念想 → delete → 报真假
-#        精讲：delete_plan   同款：delete_task / delete_record（不记流水）/ delete_document（还路径）
-# 菜谱E 特殊：各有各的剧情
-#        update_task（部分更新+状态机）/ record_chat_turn（首轮自动建会话）
-#        tasks_of_today（或条件）/ get_statistics（聚合统计）/ delete_chat_session（先批量删消息）
+"""计划、任务、记录、会话及知识库文档的 MySQL 数据访问。"""
+import json
 from datetime import date, datetime
 
-from sqlalchemy import distinct, func
-from sqlalchemy.orm import Session
-
-from database.models import (
-    ChatMessage,
-    ChatSession,
-    KnowledgeDocument,
-    LearningRecord,
-    StudyPlan,
-    StudyTask,
-)
+from pymysql.cursors import DictCursor
 
 
-def _plan_dict(p: StudyPlan) -> dict:
-    return {
-        "id": p.id,
-        "topic": p.topic,
-        "days": p.days,
-        "stages": p.stages or [],
-        "status": p.status,
-        "created_at": p.created_at.isoformat(timespec="seconds"),
-    }
+TASK_COLUMNS = "id, title, due_date, status, created_at, completed_at"
+DOCUMENT_COLUMNS = "id, filename, size, status, chunk_count, error, created_at"
 
 
-def _task_dict(t: StudyTask) -> dict:
-    return {
-        "id": t.id,
-        "title": t.title,
-        "due_date": t.due_date or "",
-        "status": t.status,
-        "created_at": t.created_at.isoformat(timespec="seconds"),
-        "completed_at": t.completed_at.isoformat(timespec="seconds") if t.completed_at else "",
-    }
+def _format_time(value: datetime | None) -> str:
+    return value.isoformat(timespec="seconds") if value else ""
 
 
-def _record_dict(r: LearningRecord) -> dict:
-    return {
-        "id": r.id,
-        "time": r.created_at.isoformat(timespec="seconds"),
-        "kind": r.kind,
-        "entry": r.entry,
-    }
+def _plan_dict(row: dict) -> dict:
+    row["stages"] = json.loads(row["stages"]) or []
+    row["created_at"] = _format_time(row["created_at"])
+    return row
+
+
+def _task_dict(row: dict) -> dict:
+    row["due_date"] = row["due_date"] or ""
+    row["created_at"] = _format_time(row["created_at"])
+    row["completed_at"] = _format_time(row["completed_at"])
+    return row
 
 
 # ---------- 学习记录 ----------
 
 
-def add_record(db: Session, kind: str, entry: str) -> None:
-    db.add(LearningRecord(kind=kind, entry=entry))
-
-
-def list_records(db: Session, limit: int = 10) -> list[dict]:
-    limit = min(max(limit, 1), 100)
-    rows = (
-        db.query(LearningRecord)
-        .order_by(LearningRecord.created_at.desc(), LearningRecord.id.desc())
-        .limit(limit)
-        .all()
+def add_record(db: DictCursor, kind: str, entry: str) -> None:
+    db.execute(
+        "INSERT INTO learning_records (kind, entry, seconds, created_at) VALUES (%s, %s, 0, %s)",
+        (kind, entry, datetime.now()),
     )
-    return [_record_dict(r) for r in rows]
 
 
-def delete_record(db: Session, record_id: int) -> bool:
-    """删除一条学习记录（最近动态）。"""
-    r = db.get(LearningRecord, record_id)
-    if r is None:
-        return False
-    db.delete(r)
-    return True
+def list_records(db: DictCursor, limit: int = 10) -> list[dict]:
+    limit = min(max(limit, 1), 100)
+    db.execute(
+        "SELECT id, created_at AS time, kind, entry FROM learning_records "
+        "ORDER BY created_at DESC, id DESC LIMIT %s",
+        (limit,),
+    )
+    return [{**row, "time": _format_time(row["time"])} for row in db.fetchall()]
+
+
+def delete_record(db: DictCursor, record_id: int) -> bool:
+    return db.execute("DELETE FROM learning_records WHERE id = %s", (record_id,)) > 0
 
 
 # ---------- 学习计划 ----------
 
 
-def create_plan(db: Session, topic: str, days: int, stages: list[dict]) -> dict:
-    plan = StudyPlan(topic=topic, days=days, stages=stages)
-    db.add(plan)
-    db.flush()  # flush 以拿到自增 id
-    add_record(db, "plan_created", f"创建计划 #{plan.id}：{topic}（{days}天）")
-    return _plan_dict(plan)
+def create_plan(db: DictCursor, topic: str, days: int, stages: list[dict]) -> dict:
+    db.execute(
+        "INSERT INTO study_plans (topic, days, stages, status, created_at) "
+        "VALUES (%s, %s, %s, 'active', %s)",
+        (topic, days, json.dumps(stages, ensure_ascii=False), datetime.now()),
+    )
+    plan_id = db.lastrowid
+    add_record(db, "plan_created", f"创建计划 #{plan_id}：{topic}（{days}天）")
+    return get_plan(db, plan_id)
 
 
-def list_plans(db: Session) -> list[dict]:
-    rows = db.query(StudyPlan).order_by(StudyPlan.created_at.desc()).all()
-    return [_plan_dict(p) for p in rows]
+def list_plans(db: DictCursor) -> list[dict]:
+    db.execute("SELECT * FROM study_plans ORDER BY created_at DESC")
+    return [_plan_dict(row) for row in db.fetchall()]
 
 
-def get_plan(db: Session, plan_id: int) -> dict | None:
-    p = db.get(StudyPlan, plan_id)
-    return _plan_dict(p) if p else None
+def get_plan(db: DictCursor, plan_id: int) -> dict | None:
+    db.execute("SELECT * FROM study_plans WHERE id = %s", (plan_id,))
+    row = db.fetchone()
+    return _plan_dict(row) if row else None
 
 
-def latest_plan(db: Session) -> dict | None:
-    p = db.query(StudyPlan).order_by(StudyPlan.created_at.desc()).first()
-    return _plan_dict(p) if p else None
+def latest_plan(db: DictCursor) -> dict | None:
+    db.execute("SELECT * FROM study_plans ORDER BY created_at DESC LIMIT 1")
+    row = db.fetchone()
+    return _plan_dict(row) if row else None
 
 
-def delete_plan(db: Session, plan_id: int) -> bool:
-    """删除学习计划，并记一条学习记录。"""
-    p = db.get(StudyPlan, plan_id)
-    if p is None:
+def delete_plan(db: DictCursor, plan_id: int) -> bool:
+    db.execute("SELECT topic FROM study_plans WHERE id = %s FOR UPDATE", (plan_id,))
+    row = db.fetchone()
+    if row is None:
         return False
-    topic, pid = p.topic, p.id
-    db.delete(p)
-    add_record(db, "plan_deleted", f"删除计划 #{pid}：{topic}")
+    db.execute("DELETE FROM study_plans WHERE id = %s", (plan_id,))
+    add_record(db, "plan_deleted", f"删除计划 #{plan_id}：{row['topic']}")
     return True
 
 
@@ -142,234 +106,219 @@ def _validate_due_date(value: str | None) -> str:
     return value
 
 
-def create_task(db: Session, title: str, due_date: str | None = "") -> dict:
+def create_task(db: DictCursor, title: str, due_date: str | None = "") -> dict:
     due_date = _validate_due_date(due_date)
-    task = StudyTask(title=title, due_date=due_date)
-    db.add(task)
-    db.flush()  # flush 以拿到自增 id
-    add_record(db, "task_created", f"创建任务 #{task.id}：{title}")
-    return _task_dict(task)
+    db.execute(
+        "INSERT INTO study_tasks (title, due_date, status, created_at) "
+        "VALUES (%s, %s, 'pending', %s)",
+        (title, due_date, datetime.now()),
+    )
+    task_id = db.lastrowid
+    add_record(db, "task_created", f"创建任务 #{task_id}：{title}")
+    return get_task(db, task_id)
 
 
-def list_tasks(db: Session, status: str | None = None) -> list[dict]:
-    q = db.query(StudyTask)
+def list_tasks(db: DictCursor, status: str | None = None) -> list[dict]:
     if status in ("pending", "completed"):
-        q = q.filter(StudyTask.status == status)
-    rows = q.order_by(StudyTask.created_at.desc()).all()
-    return [_task_dict(t) for t in rows]
+        db.execute(
+            f"SELECT {TASK_COLUMNS} FROM study_tasks WHERE status = %s ORDER BY created_at DESC",
+            (status,),
+        )
+    else:
+        db.execute(f"SELECT {TASK_COLUMNS} FROM study_tasks ORDER BY created_at DESC")
+    return [_task_dict(row) for row in db.fetchall()]
 
 
-def get_task(db: Session, task_id: int) -> dict | None:
-    t = db.get(StudyTask, task_id)
-    return _task_dict(t) if t else None
+def get_task(db: DictCursor, task_id: int) -> dict | None:
+    db.execute(f"SELECT {TASK_COLUMNS} FROM study_tasks WHERE id = %s", (task_id,))
+    row = db.fetchone()
+    return _task_dict(row) if row else None
 
 
-def update_task(db: Session, task_id: int, fields: dict) -> dict | None:
+def update_task(db: DictCursor, task_id: int, fields: dict) -> dict | None:
     """部分更新；状态切到 completed 时补 completed_at 并记一条学习记录。"""
-    t = db.get(StudyTask, task_id)
-    if t is None:
+    db.execute(f"SELECT {TASK_COLUMNS} FROM study_tasks WHERE id = %s FOR UPDATE", (task_id,))
+    row = db.fetchone()
+    if row is None:
         return None
 
-    # 在修改任何字段前校验，避免非法日期导致部分更新。
-    due_date = _validate_due_date(fields["due_date"]) if "due_date" in fields else None
+    due_date = _validate_due_date(fields["due_date"]) if "due_date" in fields else row["due_date"]
+    title = fields.get("title") or row["title"]
+    status = row["status"]
+    completed_at = row["completed_at"]
     new_status = fields.get("status")
-    if "title" in fields and fields["title"]:
-        t.title = fields["title"]
-    if "due_date" in fields:
-        t.due_date = due_date
+    if new_status in ("pending", "completed") and new_status != status:
+        status = new_status
+        completed_at = datetime.now() if status == "completed" else None
+        if completed_at:
+            add_record(db, "task_completed", f"完成任务 #{task_id}：{title}")
 
-    if new_status in ("pending", "completed") and new_status != t.status:
-        t.status = new_status
-        if new_status == "completed":
-            t.completed_at = datetime.now()
-            add_record(db, "task_completed", f"完成任务 #{t.id}：{t.title}")
-        else:
-            t.completed_at = None
-    db.flush()
-    return _task_dict(t)
+    db.execute(
+        "UPDATE study_tasks SET title = %s, due_date = %s, status = %s, completed_at = %s "
+        "WHERE id = %s",
+        (title, due_date, status, completed_at, task_id),
+    )
+    row.update(title=title, due_date=due_date, status=status, completed_at=completed_at)
+    return _task_dict(row)
 
 
-def delete_task(db: Session, task_id: int) -> bool:
-    t = db.get(StudyTask, task_id)
-    if t is None:
+def delete_task(db: DictCursor, task_id: int) -> bool:
+    db.execute("SELECT title FROM study_tasks WHERE id = %s FOR UPDATE", (task_id,))
+    row = db.fetchone()
+    if row is None:
         return False
-    title, old_id = t.title, t.id
-    db.delete(t)
-    add_record(db, "task_deleted", f"删除任务 #{old_id}：{title}")
+    db.execute("DELETE FROM study_tasks WHERE id = %s", (task_id,))
+    add_record(db, "task_deleted", f"删除任务 #{task_id}：{row['title']}")
     return True
 
 
-def tasks_of_today(db: Session) -> list[dict]:
-    """今日任务：截止日期=今天，或创建日期=今天。"""
+def tasks_of_today(db: DictCursor) -> list[dict]:
+    """今日任务：截止日期为今天，或创建日期为今天。"""
     today = date.today().isoformat()
-    rows = (
-        db.query(StudyTask)
-        .filter(
-            (StudyTask.due_date == today)
-            | (func.date(StudyTask.created_at) == today)
-        )
-        .order_by(StudyTask.created_at.desc())
-        .all()
+    db.execute(
+        f"SELECT {TASK_COLUMNS} FROM study_tasks "
+        "WHERE due_date = %s OR DATE(created_at) = %s ORDER BY created_at DESC",
+        (today, today),
     )
-    return [_task_dict(t) for t in rows]
+    return [_task_dict(row) for row in db.fetchall()]
 
 
 # ---------- 统计 ----------
 
 
-def get_statistics(db: Session) -> dict:
-    study_days = (
-        db.query(func.count(distinct(func.date(LearningRecord.created_at)))).scalar() or 0
+def get_statistics(db: DictCursor) -> dict:
+    db.execute(
+        "SELECT (SELECT COUNT(DISTINCT DATE(created_at)) FROM learning_records) AS study_days, "
+        "(SELECT COUNT(*) FROM study_tasks) AS tasks_total, "
+        "(SELECT COUNT(*) FROM study_tasks WHERE status = 'completed') AS tasks_completed, "
+        "(SELECT COUNT(*) FROM study_plans) AS plans_total"
     )
-    tasks_total = db.query(func.count(StudyTask.id)).scalar() or 0
-    tasks_completed = (
-        db.query(func.count(StudyTask.id)).filter(StudyTask.status == "completed").scalar()
-        or 0
-    )
-    plans_total = db.query(func.count(StudyPlan.id)).scalar() or 0
-    return {
-        "study_days": int(study_days),
-        "tasks_total": int(tasks_total),
-        "tasks_completed": int(tasks_completed),
-        "completion_rate": (
-            f"{tasks_completed / tasks_total * 100:.0f}%" if tasks_total else "0%"
-        ),
-        "plans_total": int(plans_total),
-    }
+    stats = db.fetchone()
+    total = stats["tasks_total"]
+    completed = stats["tasks_completed"]
+    stats["completion_rate"] = f"{completed / total * 100:.0f}%" if total else "0%"
+    return stats
 
 
 # ---------- 会话历史 ----------
 
 
-def record_chat_turn(db: Session, session_id: int | None, user_text: str, reply_text: str) -> int:
-    """保存一轮对话：会话不存在则创建（标题取首条消息），返回会话 id。"""
-    session = db.get(ChatSession, session_id) if session_id else None
+def record_chat_turn(db: DictCursor, session_id: int | None, user_text: str, reply_text: str) -> int:
+    """保存一轮对话，会话不存在时按首条消息生成标题。"""
+    session = None
+    if session_id:
+        db.execute("SELECT title FROM chat_sessions WHERE id = %s FOR UPDATE", (session_id,))
+        session = db.fetchone()
+
+    now = datetime.now()
+    text = user_text.strip()
     if session is None:
-        title = user_text.strip()[:30] + ("…" if len(user_text.strip()) > 30 else "")
-        session = ChatSession(title=title)
-        db.add(session)
-        db.flush()
+        title = text[:30] + ("…" if len(text) > 30 else "")
+        db.execute(
+            "INSERT INTO chat_sessions (title, created_at, updated_at) VALUES (%s, %s, %s)",
+            (title, now, now),
+        )
+        session_id = db.lastrowid
     else:
-        session.updated_at = datetime.now()
-        if not session.title:
-            session.title = user_text.strip()[:30]
-    db.add(ChatMessage(session_id=session.id, role="user", content=user_text))
-    db.add(ChatMessage(session_id=session.id, role="assistant", content=reply_text))
-    db.flush()
-    return session.id
+        db.execute(
+            "UPDATE chat_sessions SET title = %s, updated_at = %s WHERE id = %s",
+            (session["title"] or text[:30], now, session_id),
+        )
+
+    db.executemany(
+        "INSERT INTO chat_messages (session_id, role, content, created_at) VALUES (%s, %s, %s, %s)",
+        [(session_id, "user", user_text, now), (session_id, "assistant", reply_text, now)],
+    )
+    return session_id
 
 
-def list_chat_sessions(db: Session, limit: int = 20) -> list[dict]:
-    rows = (
-        db.query(ChatSession)
-        .order_by(ChatSession.updated_at.desc(), ChatSession.id.desc())
-        .limit(limit)
-        .all()
+def list_chat_sessions(db: DictCursor, limit: int = 20) -> list[dict]:
+    db.execute(
+        "SELECT id, title, updated_at FROM chat_sessions ORDER BY updated_at DESC, id DESC LIMIT %s",
+        (limit,),
     )
     return [
-        {
-            "id": s.id,
-            "title": s.title or "(未命名会话)",
-            "updated_at": s.updated_at.isoformat(timespec="seconds"),
-        }
-        for s in rows
+        {**row, "title": row["title"] or "(未命名会话)", "updated_at": _format_time(row["updated_at"])}
+        for row in db.fetchall()
     ]
 
 
-def get_chat_messages(db: Session, session_id: int) -> list[dict] | None:
-    """会话消息列表；会话不存在返回 None。"""
-    if db.get(ChatSession, session_id) is None:
+def get_chat_messages(db: DictCursor, session_id: int) -> list[dict] | None:
+    """会话消息列表，会话不存在返回 None。"""
+    db.execute("SELECT id FROM chat_sessions WHERE id = %s", (session_id,))
+    if db.fetchone() is None:
         return None
-    rows = (
-        db.query(ChatMessage)
-        .filter(ChatMessage.session_id == session_id)
-        .order_by(ChatMessage.id.asc())
-        .all()
+    db.execute(
+        "SELECT id, role, content, created_at FROM chat_messages WHERE session_id = %s ORDER BY id",
+        (session_id,),
     )
-    return [
-        {
-            "id": m.id,
-            "role": m.role,
-            "content": m.content,
-            "created_at": m.created_at.isoformat(timespec="seconds"),
-        }
-        for m in rows
-    ]
+    return [{**row, "created_at": _format_time(row["created_at"])} for row in db.fetchall()]
 
 
-def delete_chat_session(db: Session, session_id: int) -> bool:
-    """删除会话及其全部消息。"""
-    session = db.get(ChatSession, session_id)
-    if session is None:
-        return False
-    db.query(ChatMessage).filter(ChatMessage.session_id == session_id).delete()
-    db.delete(session)
-    return True
+def delete_chat_session(db: DictCursor, session_id: int) -> bool:
+    """删除会话，由外键级联删除消息。"""
+    return db.execute("DELETE FROM chat_sessions WHERE id = %s", (session_id,)) > 0
 
 
 # ---------- 知识库文档 ----------
 
 
-def _doc_dict(d: KnowledgeDocument, include_chunks: bool = False) -> dict:
-    base = {
-        "id": d.id,
-        "filename": d.filename,
-        "size": d.size,
-        "status": d.status,
-        "chunk_count": d.chunk_count,
-        "error": d.error,
-        "created_at": d.created_at.isoformat(timespec="seconds"),
-    }
-    if include_chunks:
-        base["chunks"] = d.chunks or []
-    return base
+def _doc_dict(row: dict) -> dict:
+    row["created_at"] = _format_time(row["created_at"])
+    if "chunks" in row:
+        row["chunks"] = json.loads(row["chunks"]) or []
+    return row
 
 
-def create_document(db: Session, filename: str, filepath: str, size: int) -> dict:
-    doc = KnowledgeDocument(filename=filename, filepath=filepath, size=size, status="processing")
-    db.add(doc)
-    db.flush()
-    return _doc_dict(doc)
+def create_document(db: DictCursor, filename: str, filepath: str, size: int) -> dict:
+    db.execute(
+        "INSERT INTO knowledge_documents "
+        "(filename, filepath, size, status, chunk_count, chunks, error, created_at) "
+        "VALUES (%s, %s, %s, 'processing', 0, '[]', '', %s)",
+        (filename, filepath, size, datetime.now()),
+    )
+    return get_document(db, db.lastrowid)
 
 
-def list_documents(db: Session) -> list[dict]:
-    """文档列表（不含 chunks，避免响应过大）。"""
-    rows = db.query(KnowledgeDocument).order_by(KnowledgeDocument.created_at.desc()).all()
-    return [_doc_dict(d) for d in rows]
+def list_documents(db: DictCursor) -> list[dict]:
+    """列出文档元数据，避免加载文档分片。"""
+    db.execute(f"SELECT {DOCUMENT_COLUMNS} FROM knowledge_documents ORDER BY created_at DESC")
+    return [_doc_dict(row) for row in db.fetchall()]
 
 
-def get_document(db: Session, doc_id: int, include_chunks: bool = False) -> dict | None:
-    d = db.get(KnowledgeDocument, doc_id)
-    return _doc_dict(d, include_chunks) if d else None
+def get_document(db: DictCursor, doc_id: int, include_chunks: bool = False) -> dict | None:
+    columns = f"{DOCUMENT_COLUMNS}, chunks" if include_chunks else DOCUMENT_COLUMNS
+    db.execute(f"SELECT {columns} FROM knowledge_documents WHERE id = %s", (doc_id,))
+    row = db.fetchone()
+    return _doc_dict(row) if row else None
 
 
 def update_document(
-    db: Session,
+    db: DictCursor,
     doc_id: int,
     status: str | None = None,
     chunk_count: int | None = None,
     chunks: list | None = None,
     error: str | None = None,
 ) -> None:
-    """更新文档的处理状态；只覆盖传了值的字段（None 表示不动）。"""
-    d = db.get(KnowledgeDocument, doc_id)
-    if d is None:
-        return
-    if status is not None:
-        d.status = status
-    if chunk_count is not None:
-        d.chunk_count = chunk_count
-    if chunks is not None:
-        d.chunks = chunks
-    if error is not None:
-        d.error = error
+    """更新已提供的字段。"""
+    fields = {
+        "status": status,
+        "chunk_count": chunk_count,
+        "chunks": json.dumps(chunks, ensure_ascii=False) if chunks is not None else None,
+        "error": error,
+    }
+    updates = {column: value for column, value in fields.items() if value is not None}
+    if updates:
+        assignments = ", ".join(f"{column} = %s" for column in updates)
+        db.execute(f"UPDATE knowledge_documents SET {assignments} WHERE id = %s", (*updates.values(), doc_id))
 
 
-def delete_document(db: Session, doc_id: int) -> str | None:
-    """删除文档记录，返回文件路径（供调用方删文件）；不存在返回 None。"""
-    d = db.get(KnowledgeDocument, doc_id)
-    if d is None:
+def delete_document(db: DictCursor, doc_id: int) -> str | None:
+    """删除文档记录并返回路径，供调用方清理文件。"""
+    db.execute("SELECT filepath FROM knowledge_documents WHERE id = %s FOR UPDATE", (doc_id,))
+    row = db.fetchone()
+    if row is None:
         return None
-    filepath = d.filepath
-    db.delete(d)
-    return filepath
+    db.execute("DELETE FROM knowledge_documents WHERE id = %s", (doc_id,))
+    return row["filepath"]

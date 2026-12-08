@@ -1,7 +1,7 @@
 """
 Agent 工具集：7 个工具（langchain @tool 声明，schema 由类型注解 + Field 描述自动生成）。
 
-处理函数负责真正干活，数据经 database/repo.py 写入 SQLite，返回统一为 JSON 字符串。
+处理函数负责真正干活，数据经 database/repo.py 写入 MySQL，返回统一为 JSON 字符串。
 
 铁律：工具如实返回数据——查不到就说查不到，绝不编造（RAG 检索同理）；
 任何异常都转为错误信息回传给模型，绝不向上抛。

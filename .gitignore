@@ -1,0 +1,25 @@
+# 环境与密钥
+.env
+.mysql/
+.venv/
+venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# 运行数据
+logs/
+data/*.db
+data/*.db-*
+data/*.sqlite3
+data/*.sqlite3-*
+data/uploads/*
+data/chroma/*
+!data/uploads/.gitkeep
+!data/chroma/.gitkeep
+
+# IDE
+.idea/
+.vscode/

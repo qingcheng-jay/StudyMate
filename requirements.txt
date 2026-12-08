@@ -18,8 +18,8 @@ chromadb>=1.0,<2.0
 pymupdf>=1.24,<2.0
 overrides>=7.0,<8.0
 
-# 数据库  ORM 框架（对象关系映射）
-SQLAlchemy>=2.0,<3.0
+# 本机 MySQL 驱动
+PyMySQL[rsa]>=1.1,<2.0
 
 # 配置文件
 PyYAML>=6.0,<7.0

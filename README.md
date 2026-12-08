@@ -4,7 +4,7 @@
 
 StudyMate AI 是一个本地运行的 AI 学习助手：用户在浏览器里与 Agent 对话，即可制定学习计划、管理任务、上传 PDF 资料并基于资料进行问答。前端是 Streamlit（`app.py`），与后端 Python 模块同进程直连，一条命令即可启动。
 
-当前版本是基础版本，重点在于完整实现 **AI Agent + Tool Calling + RAG** 这条主线：LangGraph 状态图驱动 LLM 自主决策调用 7 个工具，数据落 SQLite 持久化；知识问答通过本地向量库检索用户上传的 PDF，并标注到页的来源——资料里没有的内容，明确拒绝编造。
+当前版本是基础版本，重点在于完整实现 **AI Agent + Tool Calling + RAG** 这条主线：LangGraph 状态图驱动 LLM 自主决策调用 7 个工具，数据落 MySQL 持久化；知识问答通过本地向量库检索用户上传的 PDF，并标注到页的来源——资料里没有的内容，明确拒绝编造。
 
 ## ✨ 核心功能
 
@@ -16,7 +16,7 @@ StudyMate AI 是一个本地运行的 AI 学习助手：用户在浏览器里与
 - 📝 **AI 学习计划** — 阶段可由 LLM 设计或自动均分为 4 阶段，通过 AI 对话创建
 - ✅ **学习任务管理** — 创建 / 完成 / 删除 / 状态筛选，跨对话通过学习记录中的任务 `#id` 闭环
 - 📊 **学习记录与统计** — 学习天数、完成率、最近动态
-- 💾 **SQLite 数据持久化** — 7 张表（计划 / 任务 / 记录 / 会话 / 消息 / 文档 / 用户），ChromaDB 向量落盘
+- 💾 **MySQL 数据持久化** — 7 张表（计划 / 任务 / 记录 / 会话 / 消息 / 文档 / 用户），ChromaDB 向量落盘
 
 ## 🤖 Agent 工作流程
 
@@ -27,7 +27,7 @@ flowchart TD
     G --> L["LLM 决策（绑定 7 个 @tool 工具）"]
     L --> D{"需要调用工具？"}
     D -- "是（tool_calls）" --> T["tools 节点：执行 Tool"]
-    T --> S["RAG 检索 / SQLite 读写"]
+    T --> S["RAG 检索 / MySQL 读写"]
     S --> L
     D -- "否 / 超过 5 轮" --> A["最终回答 + 工具轨迹"]
     A --> U
@@ -66,8 +66,8 @@ RAG 让 StudyMate AI 基于用户自己上传的学习资料回答问题，而�
 - ChromaDB
 
 ### Database
-- SQLite
-- SQLAlchemy
+- MySQL
+- PyMySQL
 
 ### Frontend
 - Streamlit（入口 `app.py`，6 个页面，直连后端 Python 模块）
@@ -80,14 +80,13 @@ StudyMate/
 ├── agent/               # ReactAgent（create_agent）：react_agent.py + tools/（7 个 @tool 工具、中间件）
 ├── model/               # 模型工厂：factory.py（ChatModel / Embeddings，延迟构造）
 ├── rag/                 # RAG：vector_store.py（langchain-chroma）/ rag_service.py / backfill.py
-├── database/            # models.py（7 张表）/ db.py / repo.py（数据访问层）
+├── database/            # schema.sql（7 张表）/ db.py / repo.py（数据访问层）
 ├── utils/               # 通用工具：path / logger / config / prompt_loader / file_handler
 ├── config/              # YAML 配置：rag / chroma / agent / prompts
 ├── prompts/             # 提示词：main_prompt.txt（Agent 系统提示词）
 ├── data/
 │   ├── uploads/         # 上传的 PDF 原件
-│   ├── chroma/          # ChromaDB 向量库
-│   └── studymate.db     # SQLite 数据库
+│   └── chroma/          # ChromaDB 向量库
 ├── logs/                # 运行日志（自动生成）
 ├── .env.example         # 环境变量模板（真实 Key 只放 .env）
 └── requirements.txt
@@ -95,7 +94,7 @@ StudyMate/
 
 ## 🚀 快速开始
 
-> 依赖 Python 3.10+，以下命令在项目根目录 `StudyMate/` 下执行（Windows）。
+> 依赖 Python 3.10+，以下命令在项目根目录 `StudyMate/` 下执行。
 
 **1. 创建虚拟环境**
 
@@ -106,17 +105,24 @@ python -m venv .venv
 **2. 安装依赖**
 
 ```bash
-.venv\Scripts\activate
-pip install -r requirements.txt
+source .venv/bin/activate  # Windows 使用 .venv\Scripts\activate
+python -m pip install -r requirements.txt
 ```
 
-**3. 配置环境变量**
+**3. 准备本机 MySQL 和环境变量**
 
-```bash
-copy .env.example .env
+启动本机 MySQL，用管理员账号登录并首次执行以下 SQL。将示例密码换成应用账号的专用密码。
+
+```sql
+CREATE DATABASE IF NOT EXISTS studymate CHARACTER SET utf8mb4;
+CREATE USER IF NOT EXISTS 'studymate_app'@'localhost' IDENTIFIED BY '填写应用账号密码';
+GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, INDEX, REFERENCES
+    ON studymate.* TO 'studymate_app'@'localhost';
 ```
 
-编辑 `.env`，填入三项配置（见下节）。
+若项目没有 `.env`，将 `.env.example` 复制为 `.env`。设置 MySQL 连接参数，并保留已有的 API 配置。
+
+从旧版 SQLite 升级时，请保留原来的 `data/studymate.db` 作为备份。首次启动会在配置的 MySQL 库里创建表，旧版的学习记录和聊天历史需要另行迁移。
 
 **4. 启动项目**
 
@@ -132,13 +138,18 @@ streamlit run app.py
 
 ## 🔐 环境变量
 
-复制 `.env.example` 为 `.env` 后填写，LLM 三项 + Embedding 一项均为必填；缺失时 Streamlit 侧边栏会给出警告，对话时也会报错：
+以下是 LLM、Embedding 和本机 MySQL 的配置项。
 
 ```env
 LLM_API_KEY=your_api_key
 LLM_BASE_URL=https://api.openai.com/v1
 LLM_MODEL=gpt-4o-mini
 DASHSCOPE_API_KEY=sk-your-dashscope-key
+MYSQL_HOST=127.0.0.1
+MYSQL_PORT=3306
+MYSQL_DATABASE=studymate
+MYSQL_USER=studymate_app
+MYSQL_PASSWORD=
 ```
 
 | 变量 | 说明 |
@@ -148,4 +159,4 @@ DASHSCOPE_API_KEY=sk-your-dashscope-key
 | `LLM_MODEL` | 模型名称 |
 | `DASHSCOPE_API_KEY` | 阿里云 DashScope API Key（RAG 文本向量化用） |
 
-> API Key 只放在 `.env`（已在 `.gitignore` 中），禁止硬编码进代码。
+> API Key 和应用账号密码保存在已被 Git 忽略的 `.env` 文件中。
